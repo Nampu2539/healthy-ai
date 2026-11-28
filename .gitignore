@@ -1,0 +1,17 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets
+.env
+
+# Editors / tools
+.vscode/
+.sixth/
+.expo/
+
+# Old duplicate folder
+healthy-ai-main/

@@ -13,6 +13,15 @@ import time
 import threading
 from collections import defaultdict
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from pathlib import Path
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
+
+from src.scoring import bmi as calc_bmi, bmi_category, score_app_user
+from src.models.clustering import load_model, predict_segment
+from src.recommender.recommendation_engine import recommend
+
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 app = FastAPI(title="Health AI API", version="2.0.0")
 
@@ -84,8 +93,19 @@ def set_cached_result(image_hash: str, result):
     ANALYSIS_CACHE[image_hash] = (result, time.time())
 
 # ━━━ Data Layer ━━━
-df = pd.read_csv("data/output/health_recommendations.csv")
+df = pd.read_csv(BASE_DIR / "data/output/health_recommendations.csv")
 TOTAL_USERS = len(df)
+try:
+    SEGMENT_MODEL = load_model(BASE_DIR / "models/segment_model.joblib")
+except Exception as e:  # e.g. saved with a different scikit-learn version
+    print(f"Retraining segment model: {e}")
+    from src.models.clustering import create_user_segments
+    create_user_segments(BASE_DIR / "data/processed/health_features.csv",
+                         BASE_DIR / "data/processed/health_segmented.csv",
+                         BASE_DIR / "models/segment_model.joblib",
+                         BASE_DIR / "models/segment_report.json")
+    SEGMENT_MODEL = load_model(BASE_DIR / "models/segment_model.joblib")
+SEGMENT_NAMES = {int(k): v for k, v in SEGMENT_MODEL["names"].items()}
 
 def get_user_or_404(user_id: int):
     """Return DataFrame row with proper bounds validation."""
@@ -97,7 +117,8 @@ def get_user_or_404(user_id: int):
     return df.iloc[user_id]
 
 
-client_gemini = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+_gemini_key = os.environ.get("GEMINI_API_KEY")
+client_gemini = genai.Client(api_key=_gemini_key) if _gemini_key else None
 GEMINI_MODEL = "gemini-2.5-flash"
 
 SYSTEM_PROMPT = """คุณคือ "นพ.เอกชัย สุขสมบูรณ์" แพทย์ผู้เชี่ยวชาญด้านเวชศาสตร์ครอบครัวและโภชนาการ จบแพทยศาสตร์จากจุฬาลงกรณ์มหาวิทยาลัย มีประสบการณ์ทางคลินิกกว่า 15 ปี และได้รับการฝึกอบรมด้าน Lifestyle Medicine จากสหรัฐอเมริกา
@@ -138,6 +159,8 @@ def should_retry_gemini_error(exception):
 )
 def call_gemini_generate(model, contents, config):
     """Helper function to call Gemini API with automatic retry on 503 errors only"""
+    if client_gemini is None:
+        raise HTTPException(status_code=503, detail="ยังไม่ได้ตั้งค่า GEMINI_API_KEY")
     return client_gemini.models.generate_content(
         model=model,
         contents=contents,
@@ -199,7 +222,8 @@ def get_analytics():
         "avg_mental":          float(df["Mental_Health_Score"].mean()),
         "avg_bmi_score":       float(df["BMI_Health_Score"].mean()) if "BMI_Health_Score" in df.columns else 70.0,
         "total_users":         len(df),
-        "segments":            df["User_Segment"].value_counts().to_dict()
+        "segments":            {int(k): int(v) for k, v in df["User_Segment"].value_counts().sort_index().items()},
+        "segment_names":       SEGMENT_NAMES,
     }
 
 @app.get("/status")
@@ -366,102 +390,81 @@ async def analyze_food(data: dict):
             detail="เกิดข้อผิดพลาด ลองใหม่ในสักครู่นะครับ"
         )
 
-@app.post("/calculate-wellness", dependencies=[Depends(verify_api_key)])
-async def calculate_wellness(data: dict):
-    age = data.get("age", 25)
-    weight = data.get("weight", 60)
-    height = data.get("height", 170)
-    sleep_hours = data.get("sleep_hours", 7)
-    activity_level = data.get("activity_level", 3)
-    gender = data.get("gender", "male")
+class WellnessInput(BaseModel):
+    age: int = Field(25, ge=1, le=120)
+    weight: float = Field(60, gt=20, le=300, description="kg")
+    height: float = Field(170, gt=100, le=250, description="cm")
+    sleep_hours: float = Field(7, ge=0, le=24)
+    activity_level: int = Field(3, ge=1, le=5)
+    gender: Literal["male", "female"] = "male"
+    resting_heart_rate: Optional[float] = Field(None, ge=30, le=220)
 
-    height_m = height / 100
-    bmi = round(weight / (height_m ** 2), 1)
-    bmi_category = (
-        "ผอม" if bmi < 18.5 else
-        "ปกติ" if bmi <= 24.9 else
-        "น้ำหนักเกิน" if bmi <= 29.9 else "อ้วน"
-    )
 
-    activity_labels = {
-        1: "ไม่ค่อยขยับเลย นั่งทำงานตลอดวัน",
-        2: "เดินบ้างเล็กน้อย ไม่ค่อยออกกำลังกาย",
-        3: "ออกกำลังกายบ้าง 1-2 ครั้งต่อสัปดาห์",
-        4: "ออกกำลังกายสม่ำเสมอ 3-4 ครั้งต่อสัปดาห์",
-        5: "ออกกำลังกายหนักมาก 5-7 ครั้งต่อสัปดาห์",
-    }
+def _explain_with_gemini(inp: WellnessInput, bmi: float, bmi_cat: str, scores: dict,
+                         segment_name: str, recs: dict) -> Optional[dict]:
+    """Ask Gemini to explain scores that were already calculated.
+    Returns None if Gemini is unavailable, so the endpoint still works."""
+    if client_gemini is None:
+        return None
+    prompt = f"""คะแนนสุขภาพต่อไปนี้คำนวณจากสูตรแล้ว ห้ามเปลี่ยนตัวเลข ให้อธิบายเป็นภาษาง่ายๆ
 
-    prompt = f"""วิเคราะห์สุขภาพของบุคคลนี้และให้คะแนนแต่ละด้าน
+เพศ: {"ชาย" if inp.gender == "male" else "หญิง"} อายุ {inp.age} ปี
+BMI: {bmi} ({bmi_cat}) ชั่วโมงนอน: {inp.sleep_hours}
+คะแนนการนอน {scores["Sleep_Health_Score"]}, การเคลื่อนไหว {scores["Activity_Health_Score"]}, หัวใจ {scores["Cardiovascular_Health_Score"]}, คะแนนรวม {scores["Overall_Wellness_Score"]}
+กลุ่ม: {segment_name}
+คำแนะนำจากระบบ: ออกกำลังกาย {recs["exercise"]} / อาหาร {recs["nutrition"]} / การนอน {recs["lifestyle"]}
 
-ข้อมูล:
-เพศ: {"ชาย" if gender == "male" else "หญิง"}
-อายุ: {age} ปี
-น้ำหนัก: {weight} กก.
-ส่วนสูง: {height} ซม.
-BMI: {bmi} ({bmi_category})
-ชั่วโมงนอน: {sleep_hours} ชั่วโมงต่อคืน
-ระดับการออกกำลังกาย: {activity_labels.get(activity_level, "")}
-
-ให้วิเคราะห์และตอบกลับเป็น JSON เท่านั้น ห้ามมีข้อความอื่น รูปแบบดังนี้:
-{{
-  "sleep_score": 0-100,
-  "activity_score": 0-100,
-  "cardiovascular_score": 0-100,
-  "mental_score": 0-100,
-  "overall_score": 0-100,
-  "summary": "สรุปสุขภาพ 2-3 ประโยคแบบธรรมชาติ ไม่ใช้ markdown",
-  "advice": "คำแนะนำสั้นๆ 1-2 ประโยค ไม่ใช้ markdown"
-}}"""
-
+ตอบเป็น JSON เท่านั้น:
+{{"summary": "สรุป 2-3 ประโยค ไม่ใช้ markdown", "advice": "คำแนะนำ 1-2 ประโยค อิงจากคำแนะนำของระบบ ไม่ใช้ markdown"}}"""
     try:
         response = call_gemini_generate(
             model=GEMINI_MODEL,
             contents=[types.Content(role="user", parts=[types.Part(text=prompt)])],
-            config=types.GenerateContentConfig(
-                system_instruction="คุณเป็นแพทย์ผู้เชี่ยวชาญ วิเคราะห์สุขภาพและตอบเป็น JSON เท่านั้น ห้ามมีข้อความอื่นนอกจาก JSON",
-                temperature=0.3,
-            )
+            config=types.GenerateContentConfig(temperature=0.3,
+                                               response_mime_type="application/json"),
         )
+        out = json.loads(response.text.replace("```json", "").replace("```", "").strip())
+        return {"summary": str(out.get("summary", "")), "advice": str(out.get("advice", ""))}
+    except Exception as e:  # any AI failure falls back to rule-based text
+        print(f"[calculate-wellness] Gemini fallback: {e}")
+        return None
 
-        text = response.text.strip()
-        text = text.replace("```json", "").replace("```", "").strip()
-        ai_result = json.loads(text)
 
-        overall_score = ai_result.get("overall_score", 0)
-        percentile = len(df[df["Overall_Wellness_Score"] < overall_score]) / len(df) * 100
-        avg_wellness = float(df["Overall_Wellness_Score"].mean())
+@app.post("/calculate-wellness", dependencies=[Depends(verify_api_key)])
+async def calculate_wellness(inp: WellnessInput):
+    bmi = round(float(calc_bmi(inp.weight, inp.height)), 1)
+    bmi_cat = bmi_category(bmi)
+    scores, details = score_app_user(inp.sleep_hours, inp.activity_level, inp.resting_heart_rate)
+    segment = predict_segment(SEGMENT_MODEL, scores)
+    segment_name = SEGMENT_NAMES[segment]
+    recs = recommend(scores["Activity_Health_Score"], bmi, inp.sleep_hours)
 
-        return {
-            "bmi": bmi,
-            "bmi_category": bmi_category,
-            "sleep_score": ai_result.get("sleep_score", 0),
-            "activity_score": ai_result.get("activity_score", 0),
-            "cardiovascular_score": ai_result.get("cardiovascular_score", 0),
-            "mental_score": ai_result.get("mental_score", 0),
-            "overall_score": overall_score,
-            "summary": ai_result.get("summary", ""),
-            "advice": ai_result.get("advice", ""),
-            "avg_wellness": round(avg_wellness, 1),
-            "percentile": round(percentile, 1),
-            "total_users": len(df)
+    text = _explain_with_gemini(inp, bmi, bmi_cat, scores, segment_name, recs)
+    ai_explained = text is not None
+    if text is None:
+        text = {
+            "summary": f"คะแนนสุขภาพรวม {scores['Overall_Wellness_Score']} จาก 100 BMI {bmi} ({bmi_cat}) อยู่ในกลุ่ม {segment_name}",
+            "advice": f"{recs['lifestyle']} ออกกำลังกายแนะนำ: {recs['exercise']}",
         }
-    except ServerError:
-        raise HTTPException(
-            status_code=503,
-            detail="Google AI API ยุ่งอยู่ลองใหม่ในสักครู่นะครับ"
-        )
-    except ClientError as e:
-        if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-            raise HTTPException(
-                status_code=429,
-                detail="ใช้ AI หนักเกินไป รอสักครู่แล้วลองใหม่นะครับ"
-            )
-        raise HTTPException(
-            status_code=500,
-            detail="เกิดข้อผิดพลาด ลองใหม่ในสักครู่นะครับ"
-        )
-    except json.JSONDecodeError:
-        raise HTTPException(
-            status_code=500,
-            detail="ไม่สามารถแปลงผลลัพธ์เป็น JSON ได้ลองใหม่"
-        )
+
+    overall = scores["Overall_Wellness_Score"]
+    percentile = float((df["Overall_Wellness_Score"] < overall).mean() * 100)
+    return {
+        "bmi": bmi,
+        "bmi_category": bmi_cat,
+        "sleep_score": scores["Sleep_Health_Score"],
+        "activity_score": scores["Activity_Health_Score"],
+        "cardiovascular_score": scores["Cardiovascular_Health_Score"],
+        "mental_score": scores["Mental_Health_Score"],
+        "overall_score": overall,
+        "summary": text["summary"],
+        "advice": text["advice"],
+        "ai_explained": ai_explained,
+        "segment": segment,
+        "segment_name": segment_name,
+        "recommendations": recs,
+        "inputs_used": details,
+        "avg_wellness": round(float(df["Overall_Wellness_Score"].mean()), 1),
+        "percentile": round(percentile, 1),
+        "total_users": TOTAL_USERS,
+    }

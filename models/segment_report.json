@@ -1,0 +1,47 @@
+{
+  "features": [
+    "Sleep_Health_Score",
+    "Activity_Health_Score",
+    "Cardiovascular_Health_Score"
+  ],
+  "n_clusters": 4,
+  "silhouette_by_k": {
+    "2": 0.269,
+    "3": 0.28,
+    "4": 0.285,
+    "5": 0.292,
+    "6": 0.299,
+    "7": 0.295,
+    "8": 0.277
+  },
+  "segments": {
+    "0": {
+      "name": "สุขภาพสมดุลดี",
+      "size": 260,
+      "Sleep_Health_Score": 86.0,
+      "Activity_Health_Score": 81.2,
+      "Cardiovascular_Health_Score": 86.7
+    },
+    "1": {
+      "name": "ควรขยับร่างกายเพิ่ม",
+      "size": 237,
+      "Sleep_Health_Score": 85.4,
+      "Activity_Health_Score": 41.9,
+      "Cardiovascular_Health_Score": 86.9
+    },
+    "2": {
+      "name": "ควรปรับการนอน",
+      "size": 240,
+      "Sleep_Health_Score": 59.4,
+      "Activity_Health_Score": 61.8,
+      "Cardiovascular_Health_Score": 86.3
+    },
+    "3": {
+      "name": "ควรดูแลหัวใจ",
+      "size": 263,
+      "Sleep_Health_Score": 81.1,
+      "Activity_Health_Score": 62.0,
+      "Cardiovascular_Health_Score": 60.1
+    }
+  }
+}

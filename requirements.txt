@@ -1,10 +1,11 @@
 fastapi
 uvicorn[standard]
 pandas
+scikit-learn
+joblib
 google-genai
 tenacity
 streamlit
-scikit-learn
 plotly
 python-dotenv
 kagglehub

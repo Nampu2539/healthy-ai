@@ -8,7 +8,8 @@ st.set_page_config(page_title="Health AI Dashboard", layout="wide")
 # ----------------------------
 # LOAD DATA
 # ----------------------------
-df = pd.read_csv("../data/output/health_recommendations.csv")
+from pathlib import Path
+df = pd.read_csv(Path(__file__).resolve().parent.parent / "data/output/health_recommendations.csv")
 
 # ----------------------------
 # SIDEBAR
@@ -111,7 +112,7 @@ if page == "👤 Profile":
     c1.metric("Age", user["Age"])
     c2.metric("BMI", round(user["BMI"],1))
     c3.metric("Wellness Score", round(user["Overall_Wellness_Score"],1))
-    c4.metric("Segment", user["User_Segment"])
+    c4.metric("Segment", user["Segment_Name"])
 
     # -------- RISK BADGE --------
     score = user["Overall_Wellness_Score"]
@@ -179,7 +180,7 @@ if page == "📊 Analytics":
         st.plotly_chart(fig1,width="stretch")
 
     with col2:
-        fig2 = px.pie(df,names="User_Segment",template=template)
+        fig2 = px.pie(df,names="Segment_Name",template=template)
         st.plotly_chart(fig2,width="stretch")
 
     # -------- INSIGHT --------

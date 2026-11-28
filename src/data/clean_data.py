@@ -1,55 +1,36 @@
-import pandas as pd
-import numpy as np
 import os
+import numpy as np
+import pandas as pd
 
-def clean_data():
+from src.scoring import bmi
 
-    print("📂 Loading raw dataset...")
-    df = pd.read_csv("data/raw/health_raw.csv")
+RAW = "data/raw/health_raw.csv"
+OUT = "data/processed/health_cleaned.csv"
 
-    # -----------------------------
-    # 1) Basic Info
-    # -----------------------------
-    print("\n📊 Dataset Shape:", df.shape)
-    print("\nColumn types:")
-    print(df.dtypes)
 
-    # -----------------------------
-    # 2) Missing Values
-    # -----------------------------
-    print("\n❓ Missing values:")
-    print(df.isnull().sum())
+def clean_data(raw_path=RAW, out_path=OUT):
+    df = pd.read_csv(raw_path)
+    print(f"Loaded {raw_path}: {df.shape}")
 
-    # แยก column types
-    numeric_cols = df.select_dtypes(include=[np.number]).columns
-    categorical_cols = df.select_dtypes(include=["object"]).columns
+    num = df.select_dtypes(include=[np.number]).columns
+    cat = df.select_dtypes(exclude=[np.number]).columns
+    df[num] = df[num].fillna(df[num].mean())
+    for c in cat:
+        df[c] = df[c].fillna(df[c].mode()[0])
 
-    # เติมค่า missing
-    print("\n🧹 Filling missing values...")
+    before = len(df)
+    df = df.drop_duplicates()
+    print(f"Removed {before - len(df)} duplicate rows")
 
-    for col in numeric_cols:
-        df[col].fillna(df[col].mean(), inplace=True)
+    # The BMI column in the raw file does not match Height/Weight,
+    # so recompute it from the two measurements.
+    df["BMI"] = bmi(df["Weight_kg"], df["Height_cm"]).round(1)
 
-    for col in categorical_cols:
-        df[col].fillna(df[col].mode()[0], inplace=True)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    df.to_csv(out_path, index=False)
+    print(f"Saved {out_path}")
+    return df
 
-    # -----------------------------
-    # 3) Remove duplicates
-    # -----------------------------
-    duplicates = df.duplicated().sum()
-    print("\nDuplicate rows:", duplicates)
-
-    df.drop_duplicates(inplace=True)
-
-    # -----------------------------
-    # 4) Save cleaned data
-    # -----------------------------
-    os.makedirs("data/processed", exist_ok=True)
-
-    save_path = "data/processed/health_cleaned.csv"
-    df.to_csv(save_path, index=False)
-
-    print("\n✅ Clean dataset saved to:", save_path)
 
 if __name__ == "__main__":
     clean_data()
